@@ -14,7 +14,9 @@ import time
 
 from flask import Flask, jsonify, render_template, request
 
-from .model import MAX_POSITIONS, TinyNumpyLM
+from .model import MAX_POSITIONS, TinyNumpyLM, forward_with_arrays, softmax_probs
+from . import selection as sel
+from .selection import WeightPlan
 from .vocab import (
     CANON_TOKENS,
     SPECIAL_ROLES,
@@ -127,7 +129,13 @@ class ModelService:
             self.accepted_counts[version_name] += 1
             return req
 
-    def score(self, version_name: str, input_ids: list[int], delay: float) -> dict[str, object]:
+    def score(
+        self,
+        version_name: str,
+        input_ids: list[int],
+        delay: float,
+        plan: WeightPlan | None = None,
+    ) -> dict[str, object]:
         req = self._accept(version_name, input_ids)  # 受理：快照已冻结
         try:
             if delay > 0:
@@ -140,8 +148,19 @@ class ModelService:
             canon_seq = [version.to_canon_id(bos)] + [
                 version.to_canon_id(i) for i in req.input_ids
             ]
-            # 2) 同一个 numpy 模型在规范编号空间推理
-            out = self.model.score(canon_seq)
+            # 2) 同一个 numpy 模型在规范编号空间推理；
+            #    若携带选型组合，则用“fp16 保存值反量化回 float64”的权重，
+            #    前向计算精度仍为原精度。
+            if plan is None:
+                arrays = self.model.weight_arrays()
+                plan_bytes = self.model.weight_bytes()
+                plan_choices = {name: "float64" for name in sel.MATRIX_NAMES}
+            else:
+                arrays = sel.build_compute_arrays(self.model, plan)
+                plan_bytes = sel.plan_total_bytes(self.model, plan)
+                plan_choices = plan.to_dict()
+            logits = forward_with_arrays(arrays, canon_seq)
+            probs = softmax_probs(logits)
             # 3) 规范编号 -> 请求版本编号，按请求版本编号升序回包
             results = []
             for canon_id in range(VOCAB_SIZE):
@@ -154,8 +173,8 @@ class ModelService:
                         "canonical_id": canon_id,
                         "token": token,
                         "role": role,
-                        "logit": float(out["logits"][canon_id]),
-                        "score": float(out["probs"][canon_id]),
+                        "logit": float(logits[canon_id]),
+                        "score": float(probs[canon_id]),
                     }
                 )
             results.sort(key=lambda item: item["token_id"])
@@ -168,6 +187,8 @@ class ModelService:
                 "canonical_input_ids": canon_seq,
                 "input_tokens": [version.token_for_id(i) for i in req.input_ids],
                 "delay_seconds": delay,
+                "weight_plan": plan_choices,
+                "weight_bytes": plan_bytes,
                 "scores": results,
             }
         finally:
@@ -269,7 +290,53 @@ def create_app() -> Flask:
             raise ServiceError(400, "delay 必须是 >= 0 的数字（秒）")
         delay = min(float(delay), MAX_DELAY_SECONDS)
 
-        result = service.score(version_name, input_ids, delay)
+        try:
+            plan = sel.plan_from_request(body.get("weight_plan"))
+        except sel.SelectionValidationError as exc:
+            raise ServiceError(400, str(exc)) from exc
+
+        result = service.score(version_name, input_ids, delay, plan=plan)
         return jsonify(result)
+
+    @app.post("/select-weights")
+    def select_weights():
+        """权重精度选型：整批带版本样例 × 字节预算 × 允许概率偏差。
+
+        成功（无论是否有预算内组合、是否达标）都返回 200 + 结构化结论；
+        只有请求本身不合法（缺样例/预算非法/编号越界等）才返回 400。
+        """
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            raise ServiceError(400, "请求体必须是 JSON 对象")
+        try:
+            samples = sel.parse_samples(body.get("samples"))
+            budget = sel.parse_budget(body.get("budget_bytes"))
+            tolerance = sel.parse_tolerance(body.get("max_prob_diff", 0.01))
+            result = sel.select_weights(service.model, samples, budget, tolerance)
+        except sel.SelectionValidationError as exc:
+            raise ServiceError(400, str(exc)) from exc
+        return jsonify(result)
+
+    @app.get("/selection/meta")
+    def selection_meta():
+        """选型页静态元信息：四张矩阵的形状/字节阶梯与最低所需字节。"""
+        min_bytes, cheapest = sel.minimum_required_bytes(service.model)
+        return jsonify(
+            {
+                "matrix_names": list(sel.MATRIX_NAMES),
+                "choice_dtypes": list(sel.CHOICE_DTYPES),
+                "original_total_bytes": service.model.weight_bytes(),
+                "minimum_required_bytes": min_bytes,
+                "minimum_plan": sel.plan_byte_breakdown(service.model, cheapest),
+                "byte_ladder": [
+                    {
+                        "mask": plan.short_mask(),
+                        "choices": plan.to_dict(),
+                        "total_bytes": sel.plan_total_bytes(service.model, plan),
+                    }
+                    for plan in sel.all_plans()
+                ],
+            }
+        )
 
     return app

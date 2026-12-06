@@ -25,6 +25,45 @@ SEED = 20261206
 
 DTYPE = np.float64
 
+# 四张二维权重矩阵：选型时可各自选择“原精度保存”或“float16 保存”。
+# b1 / b2 是偏置（一维），按需求“偏置照旧”，始终以原精度 float64 保存与计算。
+MATRIX_NAMES: tuple[str, ...] = ("token_embed", "position_embed", "w1", "w2")
+BIAS_NAMES: tuple[str, ...] = ("b1", "b2")
+WEIGHT_NAMES: tuple[str, ...] = MATRIX_NAMES + BIAS_NAMES
+
+
+def forward_with_arrays(
+    arrays: dict[str, np.ndarray], canon_ids: list[int]
+) -> np.ndarray:
+    """用给定权重数组执行前向，输出规范编号空间的 logits（全程 float64 计算）。
+
+    选型时 float16 保存的矩阵会先 ``astype(float16).astype(float64)`` 还原成
+    原精度再传入，因此“保存精度”只影响驻留/部署字节与权重数值，不改变前向计算精度。
+    """
+    if not canon_ids:
+        raise ValueError("输入序列至少应包含 BOS")
+    if len(canon_ids) > MAX_POSITIONS:
+        raise ValueError(f"序列长度 {len(canon_ids)} 超过上限 {MAX_POSITIONS}")
+    for cid in canon_ids:
+        if not 0 <= cid < VOCAB_SIZE:
+            raise ValueError(f"规范编号 {cid} 越界")
+
+    positions = np.arange(len(canon_ids), dtype=np.int64)
+    ids = np.asarray(canon_ids, dtype=np.int64)
+    h = arrays["token_embed"][ids] + arrays["position_embed"][positions]
+    h = h.mean(axis=0)
+
+    hidden = np.tanh(h @ arrays["w1"].T + arrays["b1"])
+    logits = hidden @ arrays["w2"].T + arrays["b2"]
+    return logits
+
+
+def softmax_probs(logits: np.ndarray) -> np.ndarray:
+    """数值稳定的 softmax。"""
+    shifted = logits - logits.max()
+    exp = np.exp(shifted)
+    return exp / exp.sum()
+
 
 class TinyNumpyLM:
     """纯 numpy 实现的迷你下一词评分模型。"""
@@ -75,30 +114,12 @@ class TinyNumpyLM:
     # —— 前向 ——
     def forward(self, canon_ids: list[int]) -> np.ndarray:
         """输入规范编号序列（已含 BOS），输出每个规范编号的 logits。"""
-        if not canon_ids:
-            raise ValueError("输入序列至少应包含 BOS")
-        if len(canon_ids) > MAX_POSITIONS:
-            raise ValueError(f"序列长度 {len(canon_ids)} 超过上限 {MAX_POSITIONS}")
-        for cid in canon_ids:
-            if not 0 <= cid < VOCAB_SIZE:
-                raise ValueError(f"规范编号 {cid} 越界")
-
-        positions = np.arange(len(canon_ids), dtype=np.int64)
-        ids = np.asarray(canon_ids, dtype=np.int64)
-        h = self.token_embed[ids] + self.position_embed[positions]
-        h = h.mean(axis=0)
-
-        hidden = np.tanh(h @ self.w1.T + self.b1)
-        logits = hidden @ self.w2.T + self.b2
-        return logits
+        return forward_with_arrays(self.weight_arrays(), canon_ids)
 
     def score(self, canon_ids: list[int]) -> dict[str, np.ndarray]:
         """返回规范编号空间下的 logits 与 softmax 得分（长度均为 VOCAB_SIZE）。"""
         logits = self.forward(canon_ids)
-        shifted = logits - logits.max()
-        exp = np.exp(shifted)
-        probs = exp / exp.sum()
-        return {"logits": logits, "probs": probs}
+        return {"logits": logits, "probs": softmax_probs(logits)}
 
     @staticmethod
     def tokens_to_canon_ids(tokens: list[str]) -> list[int]:

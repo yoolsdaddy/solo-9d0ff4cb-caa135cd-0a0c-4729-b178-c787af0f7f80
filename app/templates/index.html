@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>双编号词元 · NumPy 小模型本地试跑</title>
+  <title>双编号词元 · NumPy 小模型本地试跑 · 权重精度选型</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
 </head>
 <body>
@@ -11,7 +11,8 @@
     <h1>双编号词元 · NumPy 小模型本地试跑</h1>
     <p class="sub">
       两版终端共用同一个语言模型；新版词表只重排词元编号，词项与特殊词角色不变。
-      回包始终使用<strong>请求版本</strong>的编号。
+      回包始终使用<strong>请求版本</strong>的编号。新增<strong>边缘权重精度选型</strong>：
+      四张矩阵可逐张选择 float64 原精度或 float16 保存，按整批样例的概率偏差与字节预算选出够用且最省的组合。
     </p>
   </header>
 
@@ -19,7 +20,7 @@
     <h2>1. 运行状态</h2>
     <div class="grid">
       <div>当前启用版本：<code id="enabled-versions">加载中…</code></div>
-      <div>内存推理权重：<code id="weight-bytes">加载中…</code></div>
+      <div>原模型驻留权重（全程 float64）：<code id="weight-bytes">加载中…</code></div>
       <div>累计受理：<code id="accepted-counts">-</code></div>
       <div>累计拒绝：<code id="rejected-counts">-</code></div>
     </div>
@@ -36,7 +37,7 @@
   </section>
 
   <section class="card">
-    <h2>2. 选版本输入前缀词元编号</h2>
+    <h2>2. 试算表单：选版本 + 前缀词元编号</h2>
     <form id="score-form">
       <label>版本
         <select id="version">
@@ -50,7 +51,16 @@
       <label>延迟试算秒数（演示撤版用，上限 30s）
         <input id="delay" value="0" size="8" />
       </label>
-      <button type="submit">试算得分</button>
+      <label>本次试算使用的权重精度
+        <select id="score-plan-mode">
+          <option value="original">原精度（四张矩阵均 float64，16288 B）</option>
+          <option value="selected" disabled>应用第 3 节的达标选型结果（尚未选型）</option>
+        </select>
+      </label>
+      <div id="score-plan-info" class="msg">当前试算使用原精度模型（四张矩阵 float64、偏置 float64，前向 float64）。</div>
+      <div class="row">
+        <button type="submit">试算得分</button>
+      </div>
     </form>
     <div id="score-meta" class="msg"></div>
     <div class="table-wrap">
@@ -66,8 +76,110 @@
     </div>
   </section>
 
+  <section class="card" id="select-card">
+    <h2>3. 权重精度选型（边缘设备内存受限）</h2>
+    <p class="hint">
+      四张权重矩阵 <code>token_embed / position_embed / w1 / w2</code> 各可保留 <strong>float64 原精度</strong>
+      或以 <strong>float16 保存</strong>；偏置 <code>b1 / b2</code> 照旧为 float64，前向计算始终用原精度
+      （float16 权重先反量化回 float64 再算）。只比较驻留字节不超预算的组合，用整批样例与原模型逐词比较概率，
+      取<strong>最大绝对偏差最小</strong>者；偏差相同选<strong>更省内存</strong>者。
+    </p>
+    <div class="sel-layout">
+      <label class="sel-samples">样例前缀批（每行一条，须带词表版本；格式 <code>v1: 4, 5, 7</code> 或 <code>v2: 19, 1, 15</code>）
+        <textarea id="sel-samples" rows="9" spellcheck="false">v1: 4, 5, 7
+v2: 19, 1, 15
+v1: 8, 9, 10
+v2: 0, 8, 14
+v1: 12, 13, 14
+v2: 18, 6, 11
+v1: 18, 19, 5
+v2: 13, 9, 1</textarea>
+      </label>
+      <div class="sel-params">
+        <label>权重字节上限 <code>budget_bytes</code>（B，只计权重数组实际驻留）
+          <input id="sel-budget" type="number" value="8000" min="0" step="1" />
+        </label>
+        <div class="chips" id="budget-chips">
+          <button type="button" data-budget="4384">4384 最低组合</button>
+          <button type="button" data-budget="6304">6304</button>
+          <button type="button" data-budget="8000">8000</button>
+          <button type="button" data-budget="9000">9000</button>
+          <button type="button" data-budget="16288">16288 全原精度</button>
+        </div>
+        <label>允许的概率偏差 <code>max_prob_diff</code>（逐词 |Δp| 上限，0~1）
+          <input id="sel-tol" type="number" value="0.0001" min="0" max="1" step="0.00001" />
+        </label>
+        <div class="row">
+          <button id="btn-select" type="button">开始选型（同批样例，改预算可重选）</button>
+          <button id="btn-select-demo" type="button" class="ghost">一键演示三种结局</button>
+        </div>
+        <pre id="sel-demo-log">（可手动选型，或点“一键演示三种结局”自动跑：达标→应用试算 / 超差保留配置 / 预算不足给最低字节）</pre>
+      </div>
+    </div>
+
+    <div id="sel-status" class="msg"></div>
+
+    <div id="sel-result" hidden>
+      <div class="sel-verdict-row">
+        <span id="sel-verdict" class="badge"></span>
+        <span id="sel-message" class="msg"></span>
+      </div>
+
+      <div id="sel-infeasible" class="warn-box" hidden>
+        <p>预算装不下任何组合。</p>
+        <p>最低所需字节数：<strong id="sel-min-bytes"></strong>
+          （四张矩阵全部 float16 保存 + b1/b2 保持 float64 的最便宜组合）。</p>
+        <div class="table-wrap">
+          <table id="sel-min-table">
+            <thead><tr><th>权重数组</th><th>形状</th><th>保存精度</th><th>字节数</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="sel-best-box">
+        <h3>选中组合（各矩阵精度与权重字节数）</h3>
+        <div class="table-wrap">
+          <table id="sel-best-table">
+            <thead>
+              <tr><th>矩阵</th><th>形状</th><th>保存精度</th><th>每元素字节</th><th>权重字节数</th><th>前向计算精度</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="sel-total-line">
+          权重驻留合计：<code id="sel-total-bytes"></code>
+          ｜预算 <code id="sel-budget-echo"></code> B，余量 <code id="sel-budget-left"></code> B
+          ｜偏置 b1+b2 固定 <code id="sel-bias-bytes"></code> B（float64）
+        </div>
+
+        <h3>偏差最大的前缀及词元（整批 × 全词表逐词比较）</h3>
+        <div id="sel-worst" class="worst-box"></div>
+
+        <div class="row">
+          <button id="btn-apply-plan" type="button">应用该达标组合到第 2 节试算表单</button>
+          <span id="apply-msg" class="msg"></span>
+        </div>
+
+        <h3>预算内全部候选组合排名（按最大绝对偏差 ↑，同偏差按字节 ↓）</h3>
+        <div class="table-wrap">
+          <table id="sel-ranking-table">
+            <thead>
+              <tr>
+                <th>名次</th><th>组合掩码<br /><small>token/pos/w1/w2</small></th>
+                <th>各矩阵精度</th><th>驻留字节</th><th>最大绝对偏差</th>
+                <th>是否达标</th><th>偏差最大词元</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section class="card">
-    <h2>3. 撤版演示（一键）</h2>
+    <h2>4. 撤版演示（一键）</h2>
     <ol>
       <li>用 v2、延迟 <code>5</code> 秒发起试算（请求先被受理并冻结编号快照）；</li>
       <li>立刻撤下 v2，在途请求仍按受理时的 v2 编号回包；</li>
@@ -80,7 +192,7 @@
   </section>
 
   <section class="card">
-    <h2>4. 两版编号对照（只换编号，词项与角色不变）</h2>
+    <h2>5. 两版编号对照（只换编号，词项与角色不变）</h2>
     <div class="table-wrap">
       <table id="vocab-table">
         <thead>
